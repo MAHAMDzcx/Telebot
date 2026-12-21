@@ -53,6 +53,7 @@ BATCH_MAX_ITEMS = 40                # دفعات أصغر = تقدم أدق
 MAX_PAGE_HEIGHT = 14000             # نقطة PDF بعد إضافة الفراغات
 CHUNK_CHARS = 4000
 LINE_H = 1.25
+IMAGE_EDGE = 14.0                   # قطع يقع أقرب من هذا لحافة صورة يُرفع فوقها
 LATIN = re.compile(r"[A-Za-z]")
 _soffice_lock = threading.Lock()
 
@@ -661,14 +662,21 @@ def auto_page_color(pix) -> tuple[float, float, float]:
     return hex_rgb("#ffd166") if count and total / count < 110 else hex_rgb("#1a56db")
 
 
-def safe_cut(y: float, line_rects: list) -> float:
-    """قطع أفقي قبل y مباشرة بدون المرور وسط أي سطر نص."""
+def safe_cut(y: float, line_rects: list, image_rects: list | tuple = ()) -> float:
+    """قطع أفقي قبل y مباشرة بدون المرور وسط أي سطر نص، وبدون قطع صورة قرب حافتها العليا."""
     cut = y - 0.5
     for _ in range(20):
+        moved = False
         hit = [r for r in line_rects if r.y0 + 0.5 < cut < r.y1 - 0.5]
-        if not hit:
+        if hit:
+            cut = min(r.y0 for r in hit) - 0.5
+            moved = True
+        for im in image_rects:
+            if im.y0 + 0.5 < cut < im.y0 + IMAGE_EDGE and im.width > 8:
+                cut = im.y0 - 0.5
+                moved = True
+        if not moved:
             break
-        cut = min(r.y0 for r in hit) - 0.5
     return max(cut, 0.0)
 
 
@@ -780,11 +788,11 @@ def interlinear_pdf(src: Path, out_pdf: Path, s: dict, ctl: Ctl) -> None:
                     lines = [ln for u in units
                              for ln in wrap_logical(font, u, max(rect.width, 20), size)]
                     h = len(lines) * size * LINE_H + 2
-                    raw.append((safe_cut(rect.y0, line_rects), h,
+                    raw.append((safe_cut(rect.y0, line_rects, image_rects), h,
                                 {"kind": "block", "rect": rect,
                                  "lines": lines, "size": size}))
             for key, pl in word_pl:
-                raw.append((safe_cut(row_top[key], line_rects), size * 1.35, pl))
+                raw.append((safe_cut(row_top[key], line_rects, image_rects), size * 1.35, pl))
 
             if not raw:
                 out.insert_pdf(doc, from_page=pno, to_page=pno)
@@ -808,26 +816,46 @@ def interlinear_pdf(src: Path, out_pdf: Path, s: dict, ctl: Ctl) -> None:
 
             bounds = [0.0] + [g["cut"] for g in gaps] + [H]
             dest_y = 0.0
+            drawn: list = []
             for k in range(len(bounds) - 1):
                 if k >= 1:
                     g = gaps[k - 1]
                     gap_rect = fitz.Rect(0, dest_y, W, dest_y + g["h"])
                     new.draw_rect(gap_rect, color=None,
                                   fill=bg_color(pix, 2, bounds[k] - 1))
-                    for im in image_rects:       # الصورة تستمر عبر الفراغ بدل ما تنقطع بخط أبيض
-                        if im.y0 + 1 < g["cut"] < im.y1 - 1 and im.width > 8:
-                            new.show_pdf_page(
-                                fitz.Rect(im.x0, dest_y, im.x1, dest_y + g["h"]), doc, pno,
-                                clip=fitz.Rect(im.x0, g["cut"] - 0.5, im.x1, g["cut"] + 0.5))
-                    occupied: list = []
-                    for pl in sorted(g["pl"], key=lambda p: -p["rect"].width):
-                        draw_placement(new, font, gap_rect, pl, color, occupied)
+                    drawn.append((gap_rect, g))
                     dest_y += g["h"]
                 clip = fitz.Rect(0, bounds[k], W, bounds[k + 1])
                 if clip.height > 0.1:
                     new.show_pdf_page(fitz.Rect(0, dest_y, W, dest_y + clip.height),
                                       doc, pno, clip=clip)
                     dest_y += clip.height
+
+            # الصور التي مرّ بها فراغ من العمق (نص بجانبها): نرسمها كاملة بدون تقطيع،
+            # ويبقى تحتها فراغ أبيض بمقدار الفراغات
+            try:
+                for im in image_rects:
+                    if (im.width < 8 or im.height < 8 or im.width > 0.9 * W
+                            or im.width * im.height > 0.4 * W * H):
+                        continue
+                    inside = [g for g in gaps
+                              if im.y0 + IMAGE_EDGE <= g["cut"] <= im.y1 - IMAGE_EDGE]
+                    if not inside:
+                        continue
+                    top = im.y0 + sum(g["h"] for g in gaps if g["cut"] <= im.y0 + 1)
+                    full_bottom = im.y1 + sum(g["h"] for g in gaps if g["cut"] < im.y1 - 1)
+                    new.draw_rect(fitz.Rect(im.x0, top, im.x1, full_bottom), color=None,
+                                  fill=bg_color(pix, max(im.x0 - 3, 1), max(im.y0 - 1, 1)))
+                    new.show_pdf_page(fitz.Rect(im.x0, top, im.x1, top + im.height),
+                                      doc, pno, clip=im)
+            except Exception:
+                log.warning("image repair skipped on page %s", pno + 1, exc_info=True)
+
+            # الترجمة العربية آخراً حتى لا يغطيها شيء
+            for gap_rect, g in drawn:
+                occupied: list = []
+                for pl in sorted(g["pl"], key=lambda p: -p["rect"].width):
+                    draw_placement(new, font, gap_rect, pl, color, occupied)
 
         ctl.set(0.99, "حفظ الملف")
         out.save(out_pdf, garbage=4, deflate=True)
